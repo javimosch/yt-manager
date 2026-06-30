@@ -1,0 +1,28 @@
+# yt-manager .gitignore
+
+# OAuth credentials (SENSITIVE — never commit)
+client_secret.json
+token.json
+*.token
+credentials.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+*.egg
+.venv/
+venv/
+env/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo

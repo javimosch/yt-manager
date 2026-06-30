@@ -1,0 +1,671 @@
+#!/usr/bin/env python3
+"""
+yt-manager — YouTube video upload & management CLI
+==================================================
+Upload, re-upload, update metadata, delete, and list your YouTube videos.
+
+Usage:
+    yt-manager auth                         First-time OAuth authentication
+    yt-manager upload <video> [options]     Upload a new video
+    yt-manager update <video-id> [options]  Update existing video's metadata
+    yt-manager delete <video-id>            Delete a video from your channel
+    yt-manager reupload <video-id> <video>  Delete then re-upload a video
+    yt-manager url <video-id>               Get the public/watch URL
+    yt-manager list [--max=N]               List your recent videos
+    yt-manager status                       Check auth status
+
+Upload options:
+    --title TEXT         Video title (default: filename)
+    --description TEXT   Video description
+    --tags TAGS          Comma-separated tags
+    --privacy MODE       privacyStatus: public, unlisted, private (default: private)
+    --category NUM       YouTube category ID (e.g., 22 for People & Blogs)
+    --language LANG      Default language (e.g., en, fr)
+    --thumbnail IMG      Path to custom thumbnail image
+
+Update options:
+    --title TEXT         New title
+    --description TEXT   New description
+    --tags TAGS          Comma-separated tags
+    --privacy MODE       privacyStatus: public, unlisted, private
+    --category NUM       YouTube category ID
+    --thumbnail IMG      Path to custom thumbnail image
+"""
+
+import os
+import sys
+import json
+import argparse
+import pickle
+import re
+import time
+import webbrowser
+from pathlib import Path
+
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload, MediaIoBaseUpload
+from googleapiclient.errors import HttpError
+import http.client as httplib
+
+# ── Configuration ──────────────────────────────────────────────────────────
+
+SCOPES = ['https://www.googleapis.com/auth/youtube']
+CONFIG_DIR = Path.home() / '.config' / 'yt-manager'
+CLIENT_SECRET_FILE = CONFIG_DIR / 'client_secret.json'
+TOKEN_FILE = CONFIG_DIR / 'token.json'
+
+YOUTUBE_API_SERVICE_NAME = 'youtube'
+YOUTUBE_API_VERSION = 'v3'
+
+# ── Auth ───────────────────────────────────────────────────────────────────
+
+def get_authenticated_service():
+    """Get an authenticated YouTube API service, running OAuth flow if needed."""
+    creds = None
+
+    if TOKEN_FILE.exists():
+        with open(TOKEN_FILE) as f:
+            creds = Credentials.from_authorized_user_info(json.load(f), SCOPES)
+
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not CLIENT_SECRET_FILE.exists():
+                print_error(f"OAuth client secret not found at {CLIENT_SECRET_FILE}")
+                print("Run: pip install google-auth-oauthlib && place client_secret.json there")
+                sys.exit(1)
+            flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_SECRET_FILE), SCOPES)
+            creds = flow.run_local_server(port=0, open_browser=True)
+
+        with open(TOKEN_FILE, 'w') as f:
+            f.write(creds.to_json())
+        os.chmod(TOKEN_FILE, 0o600)
+        print_success("OAuth token saved")
+
+    return build(YOUTUBE_API_SERVICE_NAME, YOUTUBE_API_VERSION, credentials=creds)
+
+
+def cmd_auth(args):
+    """Explicitly run the OAuth authentication flow."""
+    print("Starting OAuth authentication flow...")
+    print(f"Using client secret: {CLIENT_SECRET_FILE}")
+    print("A browser window will open. Sign in with your Google/YouTube account.\n")
+    
+    flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_SECRET_FILE), SCOPES)
+    creds = flow.run_local_server(port=0, open_browser=True)
+
+    with open(TOKEN_FILE, 'w') as f:
+        f.write(creds.to_json())
+    os.chmod(TOKEN_FILE, 0o600)
+    
+    # Verify access
+    youtube = build(YOUTUBE_API_SERVICE_NAME, YOUTUBE_API_VERSION, credentials=creds)
+    channel = youtube.channels().list(part='snippet', mine=True).execute()
+    name = channel['items'][0]['snippet']['title']
+    
+    print_success(f"Authenticated as channel: {name}")
+    print(f"Token saved to: {TOKEN_FILE}")
+
+
+def cmd_status(args):
+    """Show authentication status."""
+    if TOKEN_FILE.exists():
+        with open(TOKEN_FILE) as f:
+            data = json.load(f)
+        expiry = data.get('expiry', 'unknown')
+        scopes = data.get('scopes', [])
+        print(f"Token file: {TOKEN_FILE}")
+        print(f"Expiry: {expiry}")
+        print(f"Scopes: {', '.join(scopes)}")
+        # Verify it works
+        try:
+            youtube = get_authenticated_service()
+            channel = youtube.channels().list(part='snippet', mine=True).execute()
+            name = channel['items'][0]['snippet']['title']
+            print_success(f"Authenticated as: {name}")
+        except Exception as e:
+            print_error(f"Auth check failed: {e}")
+    else:
+        print_warning("No token found. Run: yt-manager auth")
+
+
+# ── Upload ─────────────────────────────────────────────────────────────────
+
+def cmd_upload(args):
+    """Upload a video to YouTube."""
+    video_path = args.video
+    if not os.path.isfile(video_path):
+        print_error(f"File not found: {video_path}")
+        sys.exit(1)
+
+    file_size = os.path.getsize(video_path)
+    print(f"Video: {video_path} ({file_size / 1024 / 1024:.1f} MB)")
+
+    title = args.title or Path(video_path).stem
+    description = args.description or ""
+    tags = [t.strip() for t in args.tags.split(',')] if args.tags else []
+    privacy = args.privacy or 'private'
+    category = args.category or '22'
+    language = args.language or 'en'
+
+    body = {
+        'snippet': {
+            'title': title,
+            'description': description,
+            'tags': tags,
+            'categoryId': category,
+            'defaultLanguage': language,
+        },
+        'status': {
+            'privacyStatus': privacy,
+            'selfDeclaredMadeForKids': False,
+        }
+    }
+
+    print(f"\nTitle:       {title}")
+    print(f"Privacy:     {privacy}")
+    print(f"Description: {description[:80]}{'...' if len(description) > 80 else ''}")
+    if tags:
+        print(f"Tags:        {', '.join(tags[:5])}{'...' if len(tags) > 5 else ''}")
+
+    print("\nUploading... (this may take a while depending on file size)")
+    
+    youtube = get_authenticated_service()
+    media = MediaFileUpload(video_path, chunksize=1024*1024*5, resumable=True)
+
+    request = youtube.videos().insert(
+        part=','.join(body.keys()),
+        body=body,
+        media_body=media
+    )
+
+    response = None
+    last_progress = 0
+    while response is None:
+        status, response = request.next_chunk()
+        if status:
+            pct = int(status.progress() * 100)
+            if pct >= last_progress + 5:  # print every 5%
+                print(f"  Progress: {pct}%", flush=True)
+                last_progress = pct
+
+    video_id = response['id']
+    url = f"https://youtu.be/{video_id}"
+    
+    print_success(f"Upload complete!")
+    print(f"Video ID: {video_id}")
+    print(f"URL:      {url}")
+
+    # Upload thumbnail if provided
+    if args.thumbnail:
+        _upload_thumbnail(youtube, video_id, args.thumbnail)
+
+    return video_id
+
+
+def _upload_thumbnail(youtube, video_id, thumbnail_path):
+    """Upload a custom thumbnail for a video."""
+    if not os.path.isfile(thumbnail_path):
+        print_warning(f"Thumbnail file not found: {thumbnail_path}")
+        return
+    try:
+        media = MediaFileUpload(thumbnail_path)
+        youtube.thumbnails().set(
+            videoId=video_id,
+            media_body=media
+        ).execute()
+        print_success("Thumbnail uploaded")
+    except Exception as e:
+        print_warning(f"Thumbnail upload failed: {e}")
+
+
+# ── Update ─────────────────────────────────────────────────────────────────
+
+def cmd_update(args):
+    """Update an existing video's metadata."""
+    video_id = args.video_id
+    youtube = get_authenticated_service()
+
+    body = {'id': video_id}
+    update_parts = []
+
+    snippet_fields = {}
+    if args.title:
+        snippet_fields['title'] = args.title
+    if args.description is not None:
+        snippet_fields['description'] = args.description
+    if args.tags is not None:
+        snippet_fields['tags'] = [t.strip() for t in args.tags.split(',')]
+    if args.category:
+        snippet_fields['categoryId'] = args.category
+    if snippet_fields:
+        update_parts.append('snippet')
+        body['snippet'] = snippet_fields
+
+    if args.privacy:
+        update_parts.append('status')
+        body['status'] = {'privacyStatus': args.privacy}
+
+    if not update_parts:
+        print_warning("No updates specified. Use --title, --description, --tags, --privacy, etc.")
+        sys.exit(0)
+
+    request = youtube.videos().update(
+        part=','.join(update_parts),
+        body=body
+    )
+    response = request.execute()
+    
+    new_title = response.get('snippet', {}).get('title', video_id)
+    print_success(f"Video updated: {new_title}")
+    print(f"URL: https://youtu.be/{video_id}")
+
+    # Upload thumbnail if provided
+    if args.thumbnail:
+        _upload_thumbnail(youtube, video_id, args.thumbnail)
+
+
+# ── Delete ─────────────────────────────────────────────────────────────────
+
+def cmd_delete(args):
+    """Delete a video from YouTube."""
+    video_id = args.video_id
+
+    # Confirm first
+    if not getattr(args, 'yes', False):
+        print(f"About to DELETE video: {video_id}")
+        youtube = get_authenticated_service()
+        try:
+            video = youtube.videos().list(part='snippet', id=video_id).execute()
+            if video['items']:
+                title = video['items'][0]['snippet']['title']
+                print(f"Title: \"{title}\"")
+        except:
+            pass
+        confirm = input("Are you sure? Type 'yes' to confirm: ")
+        if confirm.lower() != 'yes':
+            print("Aborted.")
+            sys.exit(0)
+
+    youtube = get_authenticated_service()
+    try:
+        youtube.videos().delete(id=video_id).execute()
+        print_success(f"Video deleted: {video_id}")
+    except HttpError as e:
+        error = json.loads(e.content)
+        print_error(f"Delete failed: {error.get('error', {}).get('message', str(e))}")
+        sys.exit(1)
+
+
+# ── Re-upload ──────────────────────────────────────────────────────────────
+
+def cmd_reupload(args):
+    """Delete an existing video and upload a new one in its place."""
+    old_video_id = args.video_id
+    video_path = args.video
+
+    # Get old metadata
+    youtube = get_authenticated_service()
+    try:
+        video = youtube.videos().list(part='snippet,status', id=old_video_id).execute()
+        if not video['items']:
+            print_error(f"Video not found: {old_video_id}")
+            sys.exit(1)
+        old = video['items'][0]
+        old_title = old['snippet']['title']
+        print(f"Replacing: \"{old_title}\" ({old_video_id})")
+    except Exception as e:
+        print_error(f"Could not fetch old video: {e}")
+        sys.exit(1)
+
+    # Confirm
+    confirm = input(f"Delete \"{old_title}\" and upload new file? Type 'yes': ")
+    if confirm.lower() != 'yes':
+        print("Aborted.")
+        sys.exit(0)
+
+    # Delete old
+    print("Deleting old video...")
+    youtube.videos().delete(id=old_video_id).execute()
+    print("  Done.")
+
+    # Upload new — inherit old metadata as defaults
+    args.title = args.title or old['snippet']['title']
+    args.description = args.description or old['snippet'].get('description', '')
+    args.tags = args.tags or ','.join(old['snippet'].get('tags', []))
+    args.privacy = args.privacy or old['status'].get('privacyStatus', 'private')
+    args.category = args.category or old['snippet'].get('categoryId', '22')
+    args.thumbnail = getattr(args, 'thumbnail', None)
+
+    new_id = cmd_upload(args)
+    print(f"\nOld video: https://youtu.be/{old_video_id} (deleted)")
+    print(f"New video: https://youtu.be/{new_id}")
+
+
+# ── URL ────────────────────────────────────────────────────────────────────
+
+def cmd_url(args):
+    """Print the public YouTube URL for a video."""
+    video_id = args.video_id
+    if not re.match(r'^[A-Za-z0-9_-]{11}$', video_id):
+        print_error(f"Invalid video ID format: {video_id}")
+        sys.exit(1)
+    url = f"https://youtu.be/{video_id}"
+    print(url)
+    return url
+
+
+# ── List ───────────────────────────────────────────────────────────────────
+
+def cmd_list(args):
+    """List recent videos from the authenticated channel."""
+    max_results = min(args.max or 20, 50)
+    youtube = get_authenticated_service()
+
+    request = youtube.videos().list(
+        part='snippet,status',
+        myRating='like'  # no, this shows liked videos
+    )
+    
+    # For own uploads, we use the search endpoint
+    channel = youtube.channels().list(part='contentDetails', mine=True).execute()
+    uploads_playlist_id = channel['items'][0]['contentDetails']['relatedPlaylists']['uploads']
+
+    request = youtube.playlistItems().list(
+        part='snippet,contentDetails',
+        playlistId=uploads_playlist_id,
+        maxResults=max_results
+    )
+
+    videos = []
+    while request and len(videos) < max_results:
+        response = request.execute()
+        for item in response['items']:
+            snippet = item['snippet']
+            video_id = item['contentDetails']['videoId']
+            published = snippet['publishedAt'][:10]
+            title = snippet['title']
+            privacy = ""
+            # Fetch privacy from video status
+            videos.append({
+                'id': video_id,
+                'title': title,
+                'published': published,
+                'url': f"https://youtu.be/{video_id}"
+            })
+        request = youtube.playlistItems().list_next(request, response)
+
+    # Fetch privacy in batch
+    if videos:
+        ids = [v['id'] for v in videos]
+        status_resp = youtube.videos().list(
+            part='status',
+            id=','.join(ids)
+        ).execute()
+        status_map = {}
+        for item in status_resp.get('items', []):
+            status_map[item['id']] = item['status']['privacyStatus']
+
+        for v in videos:
+            v['privacy'] = status_map.get(v['id'], '?')
+
+    if not videos:
+        print("No videos found.")
+        return
+
+    # Print table
+    print(f"{'':3s} {'Published':12s} {'Privacy':10s} {'Title'}")
+    print("-" * 80)
+    for i, v in enumerate(videos, 1):
+        priv_icon = {'public': '🌍', 'unlisted': '🔗', 'private': '🔒'}.get(v['privacy'], '❓')
+        print(f"{i:3d} {v['published']:12s} {priv_icon} {v['privacy']:8s} {v['title'][:55]}")
+    
+    # Print URLs at the end
+    print("\nURLs:")
+    for v in videos:
+        print(f"  {v['url']}")
+
+
+# ── Search ────────────────────────────────────────────────────────────────
+
+def cmd_search(args):
+    """Search videos by title, tags, or description."""
+    query = args.query.lower()
+    max_results = min(args.max or 50, 50)
+    youtube = get_authenticated_service()
+
+    # Get all video IDs from uploads playlist
+    channel = youtube.channels().list(part='contentDetails', mine=True).execute()
+    uploads_id = channel['items'][0]['contentDetails']['relatedPlaylists']['uploads']
+
+    all_ids = []
+    req = youtube.playlistItems().list(
+        part='contentDetails',
+        playlistId=uploads_id,
+        maxResults=50
+    )
+    while req:
+        resp = req.execute()
+        for item in resp['items']:
+            all_ids.append(item['contentDetails']['videoId'])
+        req = youtube.playlistItems().list_next(req, resp)
+
+    # Batch-fetch full snippet (has tags) in groups of 50
+    matched = []
+    for i in range(0, len(all_ids), 50):
+        batch = all_ids[i:i+50]
+        vid_resp = youtube.videos().list(
+            part='snippet,status',
+            id=','.join(batch)
+        ).execute()
+        for item in vid_resp.get('items', []):
+            s = item['snippet']
+            title = s['title']
+            tags = s.get('tags', [])
+            desc = s.get('description', '')
+            if query in title.lower() or any(query in t.lower() for t in tags) or query in desc.lower():
+                matched.append({
+                    'id': item['id'],
+                    'title': title,
+                    'published': s['publishedAt'][:10],
+                    'privacy': item['status']['privacyStatus'],
+                    'url': f"https://youtu.be/{item['id']}"
+                })
+
+    if not matched:
+        print(f'No videos matching "{args.query}".')
+        return
+
+    print(f'{"":3s} {"Published":12s} {"Privacy":10s} {"Title"}')
+    print("-" * 80)
+    for i, v in enumerate(matched[:max_results], 1):
+        priv_icon = {'public': '🌍', 'unlisted': '🔗', 'private': '🔒'}.get(v['privacy'], '❓')
+        print(f"{i:3d} {v['published']:12s} {priv_icon} {v['privacy']:8s} {v['title'][:55]}")
+
+    print("\nURLs:")
+    for v in matched[:max_results]:
+        print(f"  {v['url']}")
+
+
+def cmd_tag(args):
+    """Add/update tags on a video for easy search."""
+    video_id = args.video_id
+    new_tags = [t.strip() for t in args.tags.split(',')]
+    mode = args.mode  # 'set' or 'add'
+
+    youtube = get_authenticated_service()
+
+    # Must fetch existing snippet — API requires title when updating snippet
+    video = youtube.videos().list(part='snippet', id=video_id).execute()
+    if not video['items']:
+        print_error(f"Video not found: {video_id}")
+        sys.exit(1)
+
+    snippet = video['items'][0]['snippet']
+
+    if mode == 'add':
+        existing = snippet.get('tags', [])
+        new_tags = existing + [t for t in new_tags if t not in existing]
+
+    # Preserve required fields: title, description, categoryId, defaultLanguage
+    update_snippet = {
+        'title': snippet['title'],
+        'description': snippet.get('description', ''),
+        'tags': new_tags,
+        'categoryId': snippet.get('categoryId', '22'),
+    }
+    if snippet.get('defaultLanguage'):
+        update_snippet['defaultLanguage'] = snippet['defaultLanguage']
+    if snippet.get('defaultAudioLanguage'):
+        update_snippet['defaultAudioLanguage'] = snippet['defaultAudioLanguage']
+
+    youtube.videos().update(
+        part='snippet',
+        body={
+            'id': video_id,
+            'snippet': update_snippet
+        }
+    ).execute()
+
+    print_success(f"Tags updated on {video_id}: {', '.join(new_tags)}")
+    print(f"URL: https://youtu.be/{video_id}")
+
+
+# ── Helpers ────────────────────────────────────────────────────────────────
+
+def print_success(msg):
+    print(f"\033[92m✓ {msg}\033[0m")
+
+def print_error(msg):
+    print(f"\033[91m✗ {msg}\033[0m")
+
+def print_warning(msg):
+    print(f"\033[93m⚠ {msg}\033[0m")
+
+
+# ── Argument Parsing ───────────────────────────────────────────────────────
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description='yt-manager — YouTube video upload & management CLI',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__
+    )
+    sub = parser.add_subparsers(dest='command', help='Command')
+
+    # auth
+    p_auth = sub.add_parser('auth', help='First-time OAuth authentication')
+
+    # status
+    p_status = sub.add_parser('status', help='Check authentication status')
+
+    # upload
+    p_up = sub.add_parser('upload', help='Upload a video to YouTube')
+    p_up.add_argument('video', help='Path to the video file')
+    p_up.add_argument('--title', help='Video title (default: filename)')
+    p_up.add_argument('--description', help='Video description', default='')
+    p_up.add_argument('--tags', help='Comma-separated tags')
+    p_up.add_argument('--privacy', choices=['public', 'unlisted', 'private'],
+                      default='private', help='Privacy status (default: private)')
+    p_up.add_argument('--category', default='22', help='YouTube category ID (default: 22 = People & Blogs)')
+    p_up.add_argument('--language', default='en', help='Default language code (default: en)')
+    p_up.add_argument('--thumbnail', help='Path to custom thumbnail image')
+
+    # update
+    p_upd = sub.add_parser('update', help='Update video metadata')
+    p_upd.add_argument('video_id', help='YouTube video ID')
+    p_upd.add_argument('--title', help='New title')
+    p_upd.add_argument('--description', help='New description')
+    p_upd.add_argument('--tags', help='New comma-separated tags')
+    p_upd.add_argument('--privacy', choices=['public', 'unlisted', 'private'],
+                       help='New privacy status')
+    p_upd.add_argument('--category', help='New category ID')
+    p_upd.add_argument('--thumbnail', help='Path to custom thumbnail image')
+
+    # delete
+    p_del = sub.add_parser('delete', help='Delete a video')
+    p_del.add_argument('video_id', help='YouTube video ID to delete')
+    p_del.add_argument('--yes', action='store_true', help='Skip confirmation')
+
+    # reupload
+    p_re = sub.add_parser('reupload', help='Delete and re-upload a video')
+    p_re.add_argument('video_id', help='Existing YouTube video ID to replace')
+    p_re.add_argument('video', help='Path to new video file')
+    p_re.add_argument('--title', help='New title (default: inherit old)')
+    p_re.add_argument('--description', help='New description (default: inherit old)')
+    p_re.add_argument('--tags', help='New comma-separated tags (default: inherit old)')
+    p_re.add_argument('--privacy', choices=['public', 'unlisted', 'private'],
+                      help='New privacy (default: inherit old)')
+    p_re.add_argument('--category', help='New category ID (default: inherit old)')
+    p_re.add_argument('--thumbnail', help='Path to new thumbnail')
+
+    # url
+    p_url = sub.add_parser('url', help='Get public YouTube URL for a video ID')
+    p_url.add_argument('video_id', help='YouTube video ID')
+
+    # list
+    p_list = sub.add_parser('list', help='List your recent videos')
+    p_list.add_argument('--max', type=int, default=20, help='Max results (default: 20, max: 50)')
+
+    # search
+    p_search = sub.add_parser('search', help='Search videos by title keyword')
+    p_search.add_argument('query', help='Keyword to search for in titles')
+    p_search.add_argument('--max', type=int, default=50, help='Max results')
+
+    # tag
+    p_tag = sub.add_parser('tag', help='Add/set tags on a video for search')
+    p_tag.add_argument('video_id', help='YouTube video ID')
+    p_tag.add_argument('tags', help='Comma-separated tags')
+    p_tag.add_argument('--mode', choices=['set', 'add'], default='set',
+                       help='"set" replaces all tags, "add" appends (default: set)')
+
+    return parser
+
+
+# ── Main ────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
+        sys.exit(1)
+
+    cmd_map = {
+        'auth': cmd_auth,
+        'status': cmd_status,
+        'upload': cmd_upload,
+        'update': cmd_update,
+        'delete': cmd_delete,
+        'reupload': cmd_reupload,
+        'url': cmd_url,
+        'list': cmd_list,
+        'search': cmd_search,
+        'tag': cmd_tag,
+    }
+
+    cmd_func = cmd_map.get(args.command)
+    if cmd_func:
+        try:
+            cmd_func(args)
+        except HttpError as e:
+            error = json.loads(e.content)
+            msg = error.get('error', {}).get('message', str(e))
+            reason = error.get('error', {}).get('errors', [{}])[0].get('reason', '')
+            print_error(f"YouTube API error: {msg} (reason: {reason})")
+            sys.exit(1)
+        except KeyboardInterrupt:
+            print("\nAborted.")
+            sys.exit(130)
+        except Exception as e:
+            print_error(f"Error: {e}")
+            sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
